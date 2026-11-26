@@ -1,0 +1,10 @@
+{
+  "allow": [
+    {
+      "file": "README.md",
+      "label": "Internal filesystem path",
+      "match": "/home/USER/",
+      "reason": "placeholder home path in documentation"
+    }
+  ]
+}
