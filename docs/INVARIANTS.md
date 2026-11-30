@@ -234,7 +234,7 @@ failure: E_PATH_DENIED; no file is written
 id: WEBTEST-024
 statement: >
   Before returning or persisting, the harness redacts: URL userinfo
-  (scheme://user:pass@host), query/fragment values whose key matches
+  (credentials in the authority component), query/fragment values whose key matches
   token|key|secret|password|auth|code|session, provider key patterns
   (sk-*, AIza*, JWT), Cookie/Authorization/Set-Cookie values, and obvious email
   addresses in server-log tails. Redaction is applied once in a shared helper,
