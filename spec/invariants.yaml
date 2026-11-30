@@ -1,0 +1,679 @@
+part: sure-web-testing
+title: sure-web-testing invariant spec
+version: "0.2.0"
+status: specified
+owner: sure-web-testing owner agent
+license: MIT (declared in pyproject.toml; no root LICENSE file)
+updated: "2026-11-30"
+brain:
+  name: sure-web-testing
+  project: "."
+  recall: "empty on 2026-11-30 (positronic_info ok, long_term/lexical; recall and query returned 0 results)"
+depends_on:
+  - "playwright>=1.50 + Chromium"
+  - "python>=3.11"
+  - "optional: google-genai>=1.0, openai>=1.0"
+consumers:
+  - sure-ui
+  - sure-e2e
+  - sure-visual
+  - sure-fidelity
+  - thunderbird-e2e
+  - outlook-future
+  - management-console-future
+
+public_contracts:
+  - name: MCP transport
+    shape: "newline-delimited JSON-RPC 2.0 over stdin/stdout"
+    version: "0.2.0"
+  - name: MCP methods
+    shape: "initialize, ping, tools/list, tools/call; notifications get no response"
+    version: "0.2.0"
+  - name: protocolVersion
+    shape: "echoes 2024-11-05 | 2025-03-26 | 2025-06-18 when requested; else 2025-06-18"
+    version: "0.2.0"
+  - name: tool result envelope
+    shape: '{status: "ok"|"error", data?: object|array, error?: string}; tools/call wraps as text content and sets isError on failure'
+    version: "0.2.0"
+  - name: browser tool surface
+    shape: "32 tools (lifecycle, navigation, DOM, interaction, capture, console/network, state, vision)"
+    version: "0.2.0"
+  - name: app-server tools
+    shape: "4 tools (start_server, stop_server, list_servers, server_logs); 36 total when ServerManager is passed"
+    version: "0.2.0"
+  - name: CLI commands
+    shape: "launch, close, goto, screenshot, dom, click, fill, info, console, network, evaluate, highlight, clear, help, quit"
+    version: "0.2.0"
+  - name: env config
+    shape: "VISION_PROVIDER, VISION_API_KEY, VISION_MODEL, VISION_BASE_URL, GOOGLE_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, ALLOW_EVALUATE, BLOCK_FILE_URL, ALLOWED_SCREENSHOT_DIR"
+    version: "0.2.0"
+  - name: versioning
+    shape: "semver; tool rename/removal/arg change = breaking + one minor deprecation window"
+    version: "0.2.0"
+  - name: serverInfo.version
+    shape: "0.2.0 (must equal pyproject.toml version)"
+    version: "0.2.0"
+
+error_taxonomy:
+  E_NO_SESSION: "tool used before launch or after close"
+  E_SESSION_ACTIVE: "second launch while a session is live"
+  E_UNKNOWN_TOOL: "tools/call name is not registered"
+  E_INVALID_ARGS: "missing, extra, wrong-type or empty required argument"
+  E_UNKNOWN_METHOD: "JSON-RPC -32601 for an unknown method"
+  E_PARSE: "JSON-RPC -32700 for malformed JSON"
+  E_INTERNAL: "JSON-RPC -32603 for an unexpected handler exception"
+  E_BLOCKED_SCHEME: "URL scheme outside the allowlist"
+  E_EVALUATE_DISABLED: "evaluate called without ALLOW_EVALUATE=true"
+  E_VISION_PROVIDER: "unknown vision provider or provider API failure"
+  E_VISION_DEP: "provider SDK not installed"
+  E_VISION_AUTH: "provider API key absent"
+  E_SERVER_DUPLICATE: "start_server reuses a live name"
+  E_SERVER_UNKNOWN: "stop/logs for an unknown server name"
+  E_SERVER_START: "server command cannot start"
+  E_SERVER_TIMEOUT: "port not ready within the timeout; process killed"
+  E_STATE_NOT_FOUND: "load_state unknown name"
+  E_PATH_DENIED: "artifact path escapes the scratch root"
+  E_IMAGE_INVALID: "analyze_image input is not PNG/JPEG"
+  E_A11Y_UNAVAILABLE: "accessibility check cannot run; reported as not assessed"
+
+invariants:
+  - id: WEBTEST-001
+    title: One active browser session per process
+    statement: >
+      A BrowserManager owns at most one live Playwright session. launch() while
+      _browser or _page is non-None returns E_SESSION_ACTIVE and leaves the
+      existing session untouched; it must not overwrite _playwright, _browser,
+      _context, _page or _session_id.
+    type: safety
+    enforcement:
+      - "BrowserManager.launch guards on an existing session before starting playwright"
+      - "unit test launches twice and asserts the first session id survives"
+    evidence:
+      - "none yet — OPEN-WEBTEST-002"
+    status: specified
+    failure: "E_SESSION_ACTIVE; no state change, first session remains usable"
+
+  - id: WEBTEST-002
+    title: close() releases every handle and resets session state
+    statement: >
+      close() attempts page, context, browser and playwright teardown
+      independently so one failing handle does not strand the rest; it is
+      idempotent (a second call returns ok) and clears _session_id,
+      _console_logs, _network_requests, _states and any injected highlight.
+    type: safety
+    enforcement:
+      - "try/finally per handle inside BrowserManager.close"
+      - "unit test calls close twice and asserts all fields are None/empty"
+    evidence:
+      - "tests/test_browser.py::test_launch_and_close (happy path only) — OPEN-WEBTEST-002"
+    status: specified
+    failure: "E_CLOSE_PARTIAL listing handles that failed; all handles are nulled"
+
+  - id: WEBTEST-003
+    title: Browser teardown on disconnect and failed launch
+    statement: >
+      Browser and app-server teardown runs on MCP disconnect, stdin EOF and any
+      exception path. A failed launch cleans the partially created playwright,
+      browser, context and page objects before returning the error.
+    type: safety
+    enforcement:
+      - "server.main registers browser.close and servers.stop_all via atexit/finally"
+      - "BrowserManager.launch wraps creation in try/except and closes partial handles"
+      - "test aborts launch after browser creation and asserts no live process"
+    evidence:
+      - "none yet — OPEN-WEBTEST-002"
+    status: specified
+    failure: "E_LAUNCH_FAILED after best-effort cleanup; no live browser handle"
+
+  - id: WEBTEST-004
+    title: App-server process groups are always reaped
+    statement: >
+      Every started app server is reaped as a process group: SIGTERM to the
+      group, then SIGKILL after 5 s, on stop_server, stop_all and process exit.
+      Shell children of the command die with it.
+    type: safety
+    enforcement:
+      - "ServerManager._terminate uses os.killpg and waits for returncode"
+      - "start_new_session=True on subprocess.Popen"
+      - "atexit.register(servers.stop_all) in server.main"
+    evidence:
+      - "tests/test_appserver.py::TestServerManager::test_stop_all_reaps_process_group"
+      - "tests/test_appserver.py::TestServerManager::test_start_ready_stop"
+      - "46 non-browser tests passed locally on 2026-11-30"
+    status: tested
+    failure: "E_SERVER_STOP if the group cannot be signalled; pid reported"
+
+  - id: WEBTEST-005
+    title: Readiness failure is bounded and surfaces the log
+    statement: >
+      A startup crash or readiness timeout returns an error within the declared
+      timeout plus 5 s, includes the captured server-log tail, and leaves no
+      half-started process or registry entry behind.
+    type: safety
+    enforcement:
+      - "ServerManager.start polls proc.poll() and 127.0.0.1:port until deadline"
+      - "timeout path calls _terminate and pops the registry entry"
+    evidence:
+      - "tests/test_appserver.py::TestServerManager::test_readiness_timeout_kills_and_returns_log"
+      - "tests/test_appserver.py::TestServerManager::test_crash_on_startup_surfaces_log"
+    status: tested
+    failure: "E_SERVER_TIMEOUT or E_SERVER_START with log tail; no live process"
+
+  - id: WEBTEST-006
+    title: Server names are unique and unknown names fail closed
+    statement: >
+      App-server names are unique among running servers. A duplicate name
+      returns E_SERVER_DUPLICATE without touching the running server; an unknown
+      name on stop/logs returns E_SERVER_UNKNOWN and lists the known names.
+    type: contract
+    enforcement:
+      - "ServerManager.start checks existing.proc.poll() is None"
+      - "ServerManager.stop/logs return the known-name set"
+    evidence:
+      - "tests/test_appserver.py::TestServerManager::test_duplicate_name_rejected"
+      - "tests/test_appserver.py::TestServerManager::test_stop_unknown_name"
+    status: tested
+    failure: "E_SERVER_DUPLICATE or E_SERVER_UNKNOWN; no state change"
+
+  - id: WEBTEST-007
+    title: App servers are loopback-only
+    statement: >
+      Readiness probes 127.0.0.1, and a command that binds a non-loopback
+      interface is rejected or explicitly reported, never silently accepted as
+      the app under test.
+    type: security
+    enforcement:
+      - "start_server refuses unless the bind target is loopback, or reports the detected bind"
+      - "acceptance test starts a 0.0.0.0 listener and asserts rejection/reporting"
+    evidence:
+      - "none yet — OPEN-WEBTEST-003"
+    status: specified
+    failure: "E_SERVER_NON_LOOPBACK; server is stopped and the bind is reported"
+
+  - id: WEBTEST-008
+    title: Every step is ordered and observable
+    statement: >
+      Each tool invocation appends exactly one record to a per-session
+      transcript: {seq, tool, arg_digest, status, started_at, ended_at,
+      duration_ms}. seq is a monotonic integer starting at 1 per session.
+      Secrets are not placed in arg_digest. A transcript tool returns records in
+      seq order and is the authoritative record of what happened.
+    type: observability
+    enforcement:
+      - "ToolRegistry.call_tool wraps every handler and records before/after"
+      - "transcript cleared by launch/close and tagged with session_id"
+      - "test asserts order, count and presence of a failed call"
+    evidence:
+      - "none yet — OPEN-WEBTEST-004"
+    status: specified
+    failure: "E_TRANSCRIPT_UNAVAILABLE if recording is disabled; the call still runs"
+
+  - id: WEBTEST-009
+    title: No hidden retry converts failure into pass
+    statement: >
+      One tool call performs at most one user-visible action. A failure is
+      returned as a failure and is never internally retried or converted to
+      success. Playwright actionability waits are bounded by the declared
+      timeout and do not repeat a failed action.
+    type: correctness
+    enforcement:
+      - "no retry loop in BrowserManager action methods"
+      - "negative test makes click fail (hidden element) and asserts one error, no success"
+    evidence:
+      - "src/browser.py (code has no retry loop; no test) — OPEN-WEBTEST-004"
+    status: implemented
+    failure: "E_ACTION_FAILED with the Playwright message; no success result"
+
+  - id: WEBTEST-010
+    title: Waits are condition-based, not fixed sleeps
+    statement: >
+      Correctness never depends on a fixed sleep. Waits use an observable
+      condition (selector state, URL, network/DOM predicate) with an explicit
+      timeout. networkidle is a heuristic and cannot be the sole success signal.
+    type: determinism
+    enforcement:
+      - "wait_for requires a selector, URL predicate or response predicate for pass"
+      - "every action/wait exposes its timeout; defaults documented"
+      - "test uses a delayed element and a condition, not sleep, to pass"
+    evidence:
+      - "none yet — OPEN-WEBTEST-016"
+    status: specified
+    failure: "E_TIMEOUT with current URL/title; no retry"
+
+  - id: WEBTEST-011
+    title: Query truncation is explicit
+    statement: >
+      query_elements reports truncation explicitly: when more than 50 elements
+      match it returns count and truncated: true, never a silently shortened
+      list.
+    type: observability
+    enforcement:
+      - "result carries count and truncated when count > returned length"
+      - "fixture with 51 elements asserts both fields"
+    evidence:
+      - "none yet — OPEN-WEBTEST-004"
+    status: specified
+    failure: "no error; truncated list plus count/truncated metadata"
+
+  - id: WEBTEST-012
+    title: Unknown tools fail closed
+    statement: >
+      An unknown tool fails closed with status error and stable E_UNKNOWN_TOOL;
+      it never guesses a similar tool or invokes a handler.
+    type: contract
+    enforcement:
+      - "ToolRegistry.call_tool returns an error for an unregistered name"
+      - "test calls a nonexistent tool"
+    evidence:
+      - "tests/test_tools.py::test_call_unknown_tool"
+    status: tested
+    failure: "E_UNKNOWN_TOOL; no handler run"
+
+  - id: WEBTEST-013
+    title: tools/call marks failures with isError
+    statement: >
+      A failed tools/call sets MCP isError: true and carries the error text; a
+      successful call never sets it.
+    type: contract
+    enforcement:
+      - "MCPServer._handle_method sets out['isError']=True when result has error"
+      - "server test covers success and failure"
+    evidence:
+      - "src/server.py::MCPServer._handle_method (code only) — OPEN-WEBTEST-005"
+    status: implemented
+    failure: "isError true plus error text; no exception to the client"
+
+  - id: WEBTEST-014
+    title: JSON-RPC method and parse errors are correct
+    statement: >
+      Unknown JSON-RPC methods return -32601; malformed JSON returns -32700;
+      notifications receive no response; ping returns {}.
+    type: contract
+    enforcement:
+      - "MCPServer._handle_method raises ValueError -> -32601"
+      - "read_message/parse error -> -32700"
+      - "req.id is None -> no response"
+    evidence:
+      - "tests/test_server.py::test_ping"
+      - "tests/test_server.py::test_unknown_method"
+      - "tests/test_server.py::test_malformed_json"
+      - "tests/test_server.py::test_notification_no_response"
+    status: tested
+    failure: "correct JSON-RPC error code; loop continues"
+
+  - id: WEBTEST-015
+    title: Protocol version negotiation never echoes an unsupported version
+    statement: >
+      initialize echoes a supported date-string protocol version when asked for
+      one, answers the newest supported version otherwise, and never echoes an
+      unsupported value such as "0.1".
+    type: compat
+    enforcement:
+      - "MCP_PROTOCOL_VERSIONS allowlist in server.py"
+      - "asked in versions ? asked : newest"
+    evidence:
+      - "tests/test_server.py::test_initialize"
+      - "tests/test_server.py::test_initialize_echoes_client_version"
+      - "tests/test_server.py::test_initialize_unknown_version_does_not_echo"
+    status: tested
+    failure: "unsupported request gets 2025-06-18; no invalid version string"
+
+  - id: WEBTEST-016
+    title: Arguments fail closed with typed errors
+    statement: >
+      Tool arguments are validated against the declared params map before the
+      handler runs. Missing required keys, unknown keys, wrong JSON types and
+      empty required strings return E_INVALID_ARGS naming the offending field.
+      No KeyError or provider exception text is the primary error.
+    type: contract
+    enforcement:
+      - "shared validate_arguments(params_decl, arguments) used by call_tool"
+      - "negative tests for missing, extra, wrong-type and empty arguments"
+    evidence:
+      - "none yet — OPEN-WEBTEST-005"
+    status: specified
+    failure: "E_INVALID_ARGS with {field, expected}; no side effect"
+
+  - id: WEBTEST-017
+    title: Tool surface changes are versioned and deprecated
+    statement: >
+      Adding a tool or optional field is non-breaking. Renaming, removing or
+      changing an argument is breaking: it requires a version bump, a
+      deprecation window of at least one minor release, and updated tools/list
+      evidence.
+    type: compat
+    enforcement:
+      - "CI contract snapshot of tool names and inputSchema"
+      - "review checklist plus changelog entry"
+    evidence:
+      - "none yet — OPEN-WEBTEST-005, OPEN-WEBTEST-013"
+    status: specified
+    failure: "CI fails when a public name changes without a version/deprecation entry"
+
+  - id: WEBTEST-018
+    title: CLI rejects unknown commands without side effects
+    statement: >
+      The CLI rejects an unknown command or malformed usage with a non-fatal
+      message, never maps it to another command, and closes the browser on exit.
+    type: contract
+    enforcement:
+      - "commands.get(cmd) None branch prints unknown command"
+      - "usage guards on goto/click/fill/evaluate/highlight"
+      - "mgr.close() after the REPL loop"
+    evidence:
+      - "src/cli.py (code only) — OPEN-WEBTEST-017"
+    status: implemented
+    failure: "message printed; REPL continues; close still runs on exit"
+
+  - id: WEBTEST-019
+    title: Vision provenance records provider, model, prompt and response
+    statement: >
+      VisionResult.to_dict() returns provider, model, effective prompt and raw
+      analysis. prompt is the exact effective prompt (or its SHA-256 plus length
+      when digest-only provenance is requested). The reported provider is the
+      class actually invoked.
+    type: observability
+    enforcement:
+      - "VisionResult carries prompt; both analyze handlers pass the effective prompt"
+      - "test asserts prompt/provider/model for a mocked provider"
+    evidence:
+      - "src/vision.py records provider/model but not prompt — OPEN-WEBTEST-006"
+    status: specified
+    failure: "E_VISION_PROVENANCE when the prompt cannot be recorded; analysis withheld"
+
+  - id: WEBTEST-020
+    title: Unknown vision providers fail closed
+    statement: >
+      An unknown vision provider fails closed with E_VISION_PROVIDER. Provider
+      selection uses only an explicit tool argument or VISION_PROVIDER and never
+      silently falls back to another provider.
+    type: contract
+    enforcement:
+      - "get_provider looks up _PROVIDERS and raises ValueError"
+      - "registry converts the exception to an error envelope"
+    evidence:
+      - "tests/test_vision.py::TestVisionProvider::test_get_provider_invalid"
+    status: tested
+    failure: "E_VISION_PROVIDER listing available providers; no network call"
+
+  - id: WEBTEST-021
+    title: Vision unavailability degrades explicitly
+    statement: >
+      Missing SDK returns E_VISION_DEP with an install hint; missing API key
+      returns E_VISION_AUTH before any network call; provider failure returns
+      E_VISION_PROVIDER with secrets redacted. No path fabricates a PASS.
+    type: safety
+    enforcement:
+      - "preflight SDK import and key presence before analyze()"
+      - "typed error mapping around provider calls"
+      - "synthetic-key redaction test"
+    evidence:
+      - "src/tools.py ImportError branch only; no key preflight — OPEN-WEBTEST-007"
+    status: specified
+    failure: "E_VISION_DEP / E_VISION_AUTH / E_VISION_PROVIDER; no verdict returned"
+
+  - id: WEBTEST-022
+    title: Vision verdicts are advisory, never an assertion substitute
+    statement: >
+      A vision verdict is labeled as a model opinion and never satisfies a
+      functional, DOM or accessibility assertion, nor a visual-regression
+      threshold by itself.
+    type: correctness
+    enforcement:
+      - "result carries kind='advisory' and no boolean pass field"
+      - "docs/consumers forbid using analysis as the sole gate"
+    evidence:
+      - "none yet — OPEN-WEBTEST-006"
+    status: specified
+    failure: "no pass/fail boolean; consumer must assert separately"
+
+  - id: WEBTEST-023
+    title: Artifacts are scratch-only and path-contained
+    statement: >
+      Screenshots, video, traces, storage-state and server logs are written only
+      under a per-process scratch root outside the tracked tree. A returned path
+      is absolute and inside that root. A caller-supplied path that escapes the
+      root returns E_PATH_DENIED before any write, using os.path.commonpath (not
+      a string prefix).
+    type: security
+    enforcement:
+      - "single scratch-root resolver used by every artifact writer"
+      - "containment tests: /tmp/../etc, /tmp-evil, absolute escape"
+    evidence:
+      - "none yet — OPEN-WEBTEST-008"
+    status: specified
+    failure: "E_PATH_DENIED; no file written"
+
+  - id: WEBTEST-024
+    title: Credentials and PII are redacted before return or persistence
+    statement: >
+      Before returning or persisting, the harness redacts URL userinfo, query/
+      fragment values for token|key|secret|password|auth|code|session, provider
+      key patterns (sk-*, AIza*, JWT), Cookie/Authorization/Set-Cookie values and
+      obvious email addresses in server-log tails. Redaction is one shared
+      helper, not per call site.
+    type: security
+    enforcement:
+      - "shared redact(text_or_url) with unit tests per pattern"
+      - "console/network/error/log tests use synthetic secrets and assert absence"
+    evidence:
+      - "only tools.py vision-error key redaction exists — OPEN-WEBTEST-007, OPEN-WEBTEST-008"
+    status: specified
+    failure: "E_REDACTION_FAILED; return nothing rather than the unredacted value"
+
+  - id: WEBTEST-025
+    title: Artifact retention is bounded
+    statement: >
+      Scratch artifacts are deleted at session close or after a bounded TTL
+      unless the caller explicitly opts into retention. Storage-state files are
+      never left behind by default.
+    type: data-hygiene
+    enforcement:
+      - "close removes the session scratch directory when retain is false"
+      - "TTL sweep with a documented maximum"
+    evidence:
+      - "none yet — OPEN-WEBTEST-008"
+    status: specified
+    failure: "E_ARTIFACT_RETAINED reporting paths when cleanup fails"
+
+  - id: WEBTEST-026
+    title: Console and network state is session-scoped and bounded
+    statement: >
+      launch() starts a new session_id and empties both buffers; every entry
+      carries session_id; get_console_logs and get_network_requests filter to the
+      current session and cap at 10,000 console and 5,000 network entries (oldest
+      dropped, with a dropped count). close() empties both buffers.
+    type: data-hygiene
+    enforcement:
+      - "buffer reset in launch and close"
+      - "bounded deque with dropped counter"
+      - "test launches, logs, relaunches and asserts old entries are absent"
+    evidence:
+      - "none yet — OPEN-WEBTEST-009"
+    status: specified
+    failure: "E_SESSION_MISMATCH if an entry lacks the live session id"
+
+  - id: WEBTEST-027
+    title: Console/network capture is metadata-only
+    statement: >
+      Capture excludes request/response bodies and Cookie/Authorization headers.
+      URL userinfo and query/fragment token values are redacted before the entry
+      is stored or returned.
+    type: security
+    enforcement:
+      - "request listener stores url/method/type/timestamp; response adds status"
+      - "redact applied to url at ingress"
+      - "test with a synthetic Authorization header and token URL asserts absence"
+    evidence:
+      - "shape is metadata-only; URLs are raw — OPEN-WEBTEST-009"
+    status: specified
+    failure: "no error; entry omitted or redacted"
+
+  - id: WEBTEST-028
+    title: No credentials in URLs or logs; TLS verification is explicit
+    statement: >
+      goto rejects or strips userinfo credentials and logs/errors never contain
+      a provider key. TLS verification is on by default; accepting a self-signed
+      certificate is an explicit opt-in (ignore_https_errors), never a silent
+      default.
+    type: security
+    enforcement:
+      - "parse and reject userinfo in goto"
+      - "no logging of env or headers"
+      - "ignore_https_errors is a launch argument defaulting to false"
+    evidence:
+      - "none yet — OPEN-WEBTEST-010"
+    status: specified
+    failure: "E_URL_CREDENTIALS / E_TLS_VERIFY; no navigation with credentials"
+
+  - id: WEBTEST-029
+    title: evaluate is opt-in
+    statement: >
+      evaluate is disabled unless ALLOW_EVALUATE=true. When disabled it returns
+      E_EVALUATE_DISABLED and executes no script.
+    type: security
+    enforcement:
+      - "BrowserManager.evaluate checks the env var before page.evaluate"
+      - "test with the env var unset asserts the error and no script ran"
+    evidence:
+      - "src/browser.py::BrowserManager.evaluate (code only) — OPEN-WEBTEST-015"
+    status: implemented
+    failure: "E_EVALUATE_DISABLED; no script executed"
+
+  - id: WEBTEST-030
+    title: Accessibility evidence is distinct from visual evidence
+    statement: >
+      A dedicated accessibility capture returns one record per checked element:
+      {selector, role, accessible_name, label, keyboard_reachable, focus_visible,
+      pass, reason}. It uses DOM/ARIA/keyboard evidence, never a screenshot. The
+      harness never emits an overall a11y pass without per-assertion pass
+      records; missing evidence is "not assessed".
+    type: correctness
+    enforcement:
+      - "new check_accessibility tool over DOM attributes and keyboard events"
+      - "fixture page with a good and a bad control; both outcomes asserted"
+    evidence:
+      - "no a11y tool exists — OPEN-WEBTEST-011"
+    status: specified
+    failure: "E_A11Y_UNAVAILABLE; reported as not assessed, never pass"
+
+  - id: WEBTEST-031
+    title: URL scheme allowlist is closed by default
+    statement: >
+      Only http, https, about and data are allowed. file:// requires an explicit
+      opt-in flag, not an unset-variable default.
+    type: security
+    enforcement:
+      - "goto allowlist includes file only when ALLOW_FILE_URL=true"
+      - "test asserts file:// is blocked by default and allowed with the opt-in"
+    evidence:
+      - "src/browser.py::goto allows file:// unless BLOCK_FILE_URL is set — OPEN-WEBTEST-010"
+    status: specified
+    failure: "E_BLOCKED_SCHEME listing the allowlist; page unchanged"
+
+  - id: WEBTEST-032
+    title: Saved state round-trips what it claims
+    statement: >
+      save_state/load_state round-trip the declared state (cookies plus origin
+      localStorage) or explicitly name the supported subset. Loading an unknown
+      state fails closed with E_STATE_NOT_FOUND.
+    type: contract
+    enforcement:
+      - "load_state restores cookies and localStorage per origin, or docs narrow to cookies"
+      - "test saves, mutates, loads, and asserts the declared state returns"
+    evidence:
+      - "docs claim cookies+localStorage; code restores cookies only — OPEN-WEBTEST-014"
+    status: specified
+    failure: "E_STATE_NOT_FOUND for unknown names; E_STATE_INVALID for malformed files"
+
+open_items:
+  - id: OPEN-WEBTEST-001
+    question: "Add .github/workflows/ci.yml running unit/integration tests, ruff, mypy and the negative/redaction suite; no workflow exists today, so nothing can reach hardened."
+    owner: operator
+    due: "before any hardened claim"
+    blocks_hardened: "WEBTEST-004, WEBTEST-005, WEBTEST-006, WEBTEST-012, WEBTEST-014, WEBTEST-015, WEBTEST-020"
+  - id: OPEN-WEBTEST-002
+    question: "Add browser lifecycle tests: second-launch rejection, idempotent close, partial-launch cleanup, teardown on EOF/exception, buffer/state reset."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-001, WEBTEST-002, WEBTEST-003"
+  - id: OPEN-WEBTEST-003
+    question: "Define loopback enforcement for start_server (detect non-loopback bind or refuse unless ALLOW_NON_LOOPBACK=true); test a 0.0.0.0 listener."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-007"
+  - id: OPEN-WEBTEST-004
+    question: "Implement the ordered step transcript and explicit query_elements truncation fields; test ordering and failure recording."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-008, WEBTEST-009, WEBTEST-011"
+  - id: OPEN-WEBTEST-005
+    question: "Add argument validation with typed codes, stable E_INVALID_ARGS/E_UNKNOWN_TOOL, an isError server test, and fix the stale 29-tool comment to 32/36."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-013, WEBTEST-016, WEBTEST-017"
+  - id: OPEN-WEBTEST-006
+    question: "Record the effective vision prompt (text or digest) in VisionResult, label results advisory, and test with a mocked provider."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-019, WEBTEST-022"
+  - id: OPEN-WEBTEST-007
+    question: "Preflight provider key (E_VISION_AUTH), unify secret/PII redaction, and add synthetic-key tests for errors, URLs, console/network and logs."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-021, WEBTEST-024"
+  - id: OPEN-WEBTEST-008
+    question: "Introduce a scratch root, replace startswith checks with commonpath, clean artifacts on close/TTL, stop writing video to ./recordings, and make start_video either restart the context or fail closed when recording was not enabled at launch."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-023, WEBTEST-024, WEBTEST-025"
+  - id: OPEN-WEBTEST-009
+    question: "Scope console/network to session_id, reset at launch, bound buffer sizes, and redact URL userinfo/query tokens."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-026, WEBTEST-027"
+  - id: OPEN-WEBTEST-010
+    question: "Reject/strip userinfo URLs, make file:// opt-in (remove the BLOCK_FILE_URL inversion), and add an explicit ignore_https_errors self-signed fixture."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-028, WEBTEST-031"
+  - id: OPEN-WEBTEST-011
+    question: "Add a distinct accessibility evidence tool (role/name/label/keyboard/focus) with good/bad synthetic fixtures; never infer a11y from pixels."
+    owner: operator
+    due: "0.4.0"
+    blocks_hardened: "WEBTEST-030"
+  - id: OPEN-WEBTEST-012
+    question: "Add a root LICENSE (MIT) and a CI license check; reconcile the hub's license: TBD."
+    owner: operator
+    due: "before publish"
+    blocks_hardened: "license claim; all hardened evidence gates"
+  - id: OPEN-WEBTEST-013
+    question: "Publish a compatibility/deprecation matrix (Python/Playwright/SDK upper bounds, tool-surface version, consumers) and pin it in CI."
+    owner: operator
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-017"
+  - id: OPEN-WEBTEST-014
+    question: "Make save_state/load_state round-trip cookies and origin localStorage, or narrow the docs and add E_STATE_NOT_FOUND."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-032"
+  - id: OPEN-WEBTEST-015
+    question: "Add a test that evaluate is refused with E_EVALUATE_DISABLED when ALLOW_EVALUATE is unset."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-029"
+  - id: OPEN-WEBTEST-016
+    question: "Replace networkidle defaults with condition-based waits (selector/URL/response) and document every action timeout."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-010"
+  - id: OPEN-WEBTEST-017
+    question: "Add CLI contract tests for unknown command, malformed usage, and close-on-exit."
+    owner: sure-web-testing owner
+    due: "0.3.0"
+    blocks_hardened: "WEBTEST-018"
+
+change_log:
+  - date: "2026-11-30"
+    change: "Initial watertight invariant spec at baseline 0.2.0: session/app-server lifecycle, ordered steps/no hidden retries, MCP/CLI contract and argument fail-closed, vision provenance/degradation, scratch/redaction/session-scoped artifacts, deterministic waits, distinct accessibility evidence, credential/TLS/file hygiene, compatibility and OPEN gaps. 32 invariants; 7 tested, 4 implemented, 21 specified. 46 non-browser tests passed locally; browser tests not run in this pass."
+    version: "0.2.0"

@@ -13,3 +13,6 @@ test-results/
 recordings/
 .superpowers/
 graphify-out/
+
+# project brain state (never committed)
+.positronic/
